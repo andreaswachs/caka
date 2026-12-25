@@ -127,12 +127,12 @@ export const api = {
     }),
   history: (id: string) => call<{ entries: HistoryEntry[] }>(`/api/sessions/${id}/history`),
   send: (id: string, text: string) =>
-    call<{ taskId: string; state: string }>(`/api/sessions/${id}/messages`, {
+    call<{ turnId: string; state: string }>(`/api/sessions/${id}/messages`, {
       method: "POST",
       body: JSON.stringify({ text }),
     }),
-  cancelTask: (id: string, taskId: string) =>
-    call<{ state: string }>(`/api/sessions/${id}/tasks/${taskId}/cancel`, { method: "POST" }),
+  cancelTask: (id: string, turnId: string) =>
+    call<{ state: string }>(`/api/sessions/${id}/tasks/${turnId}/cancel`, { method: "POST" }),
 };
 
 /**

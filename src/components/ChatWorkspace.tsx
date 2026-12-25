@@ -11,7 +11,7 @@
  * newline) and stays focused after sending.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { HistoryEntry, SessionInfo } from "../client/api";
 import type { TurnState } from "../App";
 
@@ -19,6 +19,9 @@ export function ChatWorkspace({
   session,
   history,
   turns,
+  pendingMessage,
+  turnError,
+  activeTurn,
   onSend,
   onCancelTurn,
   offline,
@@ -26,6 +29,12 @@ export function ChatWorkspace({
   session: SessionInfo | null;
   history: HistoryEntry[];
   turns: Map<string, TurnState>;
+  /** The optimistic user echo between Send and the SSE turn_start. */
+  pendingMessage: { id: string; text: string } | null;
+  /** A send-side error shown inline above the composer. */
+  turnError: string | null;
+  /** The in-flight turn; the composer disables while it runs. */
+  activeTurn: TurnState | null;
   onSend: (text: string) => void;
   onCancelTurn: (taskId: string) => void;
   offline: boolean;
@@ -77,13 +86,30 @@ export function ChatWorkspace({
             ),
           )}
 
+          {pendingMessage && (
+            <div className="flex justify-end opacity-70" aria-live="polite">
+              <div className="max-w-[85%] rounded-lg rounded-br-sm bg-primary/12 border border-primary/20 px-4 py-2.5">
+                <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground/95">{pendingMessage.text}</p>
+                <p className="text-[11px] text-muted-foreground/60 font-mono mt-1">sending…</p>
+              </div>
+            </div>
+          )}
+
           {liveTurns.map(t => (
             <LiveTurn key={t.taskId} turn={t} onCancel={() => onCancelTurn(t.taskId)} />
           ))}
         </div>
       </div>
 
-      <Composer onSend={onSend} disabled={offline} />
+      {turnError && (
+        <div className="max-w-3xl mx-auto w-full px-6 pt-3">
+          <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-2.5 text-[12.5px] text-destructive" role="alert">
+            {turnError}
+          </div>
+        </div>
+      )}
+
+      <Composer onSend={onSend} disabled={offline || !!activeTurn} busy={!!activeTurn} />
     </main>
   );
 }
@@ -186,7 +212,7 @@ function LiveTurn({ turn, onCancel }: { turn: TurnState; onCancel: () => void })
   );
 }
 
-function Composer({ onSend, disabled }: { onSend: (text: string) => void; disabled: boolean }) {
+function Composer({ onSend, disabled, busy }: { onSend: (text: string) => void; disabled: boolean; busy: boolean }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement>(null);
 
@@ -213,7 +239,7 @@ function Composer({ onSend, disabled }: { onSend: (text: string) => void; disabl
                 submit();
               }
             }}
-            placeholder="Message the agent… (Shift+Enter for a new line)"
+            placeholder={busy ? "Agent is working — press Escape in the transcript to cancel" : "Message the agent… (Shift+Enter for a new line)"}
             className="w-full bg-transparent px-4 py-3 text-[13.5px] leading-relaxed placeholder:text-muted-foreground/50 outline-none resize-none"
           />
           <div className="flex items-center justify-between px-3 pb-2.5">

@@ -21,6 +21,7 @@ import { Auth } from "./auth";
 import { EventBus } from "./nats";
 import { KagentApi } from "./kagent/api";
 import { handleApi, type ServerDeps } from "./routes";
+import { TurnTracker } from "./turns";
 
 const cfg = loadConfig();
 const isProd = process.env.NODE_ENV === "production";
@@ -36,6 +37,7 @@ const deps: ServerDeps = {
   api: apiFor,
   bus,
   auth,
+  turns: new TurnTracker(),
 };
 
 const HEALTHY = new Response("ok", { headers: { "cache-control": "no-store" } });

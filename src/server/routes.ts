@@ -20,6 +20,7 @@
  */
 
 import { KagentApi, GrpcError, GRPC_STATUS, type Session, type Task } from "./kagent/api";
+import type { TurnTracker } from "./turns";
 import { EventBus, type ChatEvent, type Usage } from "./nats";
 import type { Auth, AuthSession } from "./auth";
 import type { Artifact, Part, Message as A2AMessage } from "@/generated/a2a_pb";
@@ -29,6 +30,7 @@ export type ServerDeps = {
   api: (user: string) => KagentApi;
   bus: EventBus;
   auth: Auth;
+  turns: TurnTracker;
 };
 
 export class HttpError extends Error {
@@ -261,23 +263,25 @@ export function apiRoutes(deps: ServerDeps): Route[] {
   // ── chat turns ──────────────────────────────────────────────────
 
   const sendMessage = route("POST", "/api/sessions/:id/messages", async (req, p, s, d) => {
-    const body = (await req.json().catch(() => ({}))) as { text?: string; streaming?: boolean };
+    const body = (await req.json().catch(() => ({}))) as { text?: string };
     const text = (body.text ?? "").trim();
     if (!text) throw new HttpError(400, "text is required");
 
     const api = d.api(s.user);
+    // Verify the session exists and belongs to this user before accepting.
     const session = await api.getSession(p.id!);
     const sessionId = session.id;
 
-    // Ack immediately with the task: the turn continues in the background,
-    // publishing events to NATS for the SSE stream to pick up.
-    const task = await api.sendMessage(session, text, true);
-    const taskId = task.id!;
+    // Accept the turn instantly with a BFF turn id. Waking the session
+    // actor (SendMessage to a suspended kagent session) takes seconds —
+    // blocking the POST on it reads as dead UI, so the kagent call runs
+    // in the background and its outcome (or failure) arrives as events
+    // on the SSE stream the client is already subscribed to.
+    const turnId = crypto.randomUUID();
+    d.turns.register(turnId, sessionId);
+    void acceptTurn(d, api, session, turnId, text);
 
-    // Fire-and-forget: follow the task and publish its events to NATS.
-    void pumpTurn(d.bus, api, session, taskId);
-
-    return Response.json({ taskId, state: taskStateName(task.status?.state) }, { status: 202 });
+    return Response.json({ turnId, state: "submitted" }, { status: 202 });
   });
 
   // ── SSE ──────────────────────────────────────────────────────────
@@ -358,7 +362,11 @@ export function apiRoutes(deps: ServerDeps): Route[] {
   const cancelTask = route("POST", "/api/sessions/:id/tasks/:taskId/cancel", async (_req, p, s, d) => {
     const api = d.api(s.user);
     const session = await api.getSession(p.id!);
-    const task = await api.cancelTask(session, p.taskId!);
+    // The client sends the BFF turn id; translate to the kagent task id
+    // once SendMessage has returned it (before that there is nothing the
+    // controller can cancel — the wake is already in flight).
+    const taskId = d.turns.taskId(p.taskId!) ?? p.taskId!;
+    const task = await api.cancelTask(session, taskId);
     return Response.json({ state: taskStateName(task.status?.state) });
   });
 
@@ -378,6 +386,50 @@ export function apiRoutes(deps: ServerDeps): Route[] {
   ];
 }
 
+// ── turn acceptance: optimistic ack → kagent call → pump ───────────────
+
+/**
+ * The background half of POST /messages: call kagent SendMessage (which may
+ * take seconds while the session actor wakes), then hand the task to the
+ * pump. Every failure path publishes to the session's event stream so the
+ * client sees it — a turn that never surfaces its failure would leave the
+ * UI stuck on "working" forever.
+ */
+async function acceptTurn(
+  d: ServerDeps,
+  api: KagentApi,
+  session: Session,
+  turnId: string,
+  text: string,
+) {
+  const sessionId = session.id;
+  const bus = d.bus;
+  try {
+    // Publish turn_start immediately — the UI shows the user's message and
+    // the typing indicator from this, not from the HTTP response.
+    await bus.publish(sessionId, { type: "turn_start", taskId: turnId, contextId: session.contextId || session.id });
+
+    const task = await api.sendMessage(session, text, true);
+    d.turns.bindTask(turnId, task.id!);
+
+    await pumpTurn(bus, api, session, turnId, task.id!);
+    d.turns.cleanup(turnId);
+  } catch (e) {
+    const message =
+      e instanceof GrpcError
+        ? e.code === GRPC_STATUS.FAILED_PRECONDITION
+          ? "The session is busy with another turn. Wait for it to finish, then send again."
+          : e.message
+        : e instanceof Error
+          ? e.message
+          : String(e);
+    console.error("[turn] send failed:", message);
+    await bus.publish(sessionId, { type: "error", taskId: turnId, message });
+    await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state: "failed" });
+    d.turns.cleanup(turnId);
+  }
+}
+
 // ── turn pump: A2A events → NATS ──────────────────────────────────────
 
 /**
@@ -387,24 +439,36 @@ export function apiRoutes(deps: ServerDeps): Route[] {
  * server-streaming follow — and falls back to GetTask polling on stream
  * failure, so a proxy hiccup cannot lose the tail of a turn.
  */
-export async function pumpTurn(bus: EventBus, api: KagentApi, session: Session, taskId: string) {
+/**
+ * Follow a running task and translate its A2A events into ChatEvents on the
+ * session's NATS subject. `turnId` is the BFF id the client already saw in
+ * the 202 + turn_start; `taskId` is the kagent task the controller knows.
+ * All published events carry the turnId so tabs that reconnected mid-turn
+ * still correlate events with the turn they belong to.
+ */
+export async function pumpTurn(
+  bus: EventBus,
+  api: KagentApi,
+  session: Session,
+  turnId: string,
+  taskId: string,
+) {
   const sessionId = session.id;
   try {
-    await bus.publish(sessionId, { type: "turn_start", taskId, contextId: session.contextId || session.id });
-    await pumpViaSubscribe(bus, api, session, taskId);
+    await pumpViaSubscribe(bus, api, session, turnId, taskId);
   } catch (e) {
     console.error("[pump] attach failed, falling back to polling:", e);
     try {
-      await pumpViaPolling(bus, api, session, taskId);
+      await pumpViaPolling(bus, api, session, turnId, taskId);
     } catch (e2) {
       console.error("[pump] polling failed:", e2);
-      await bus.publish(sessionId, { type: "error", taskId, message: e2 instanceof Error ? e2.message : String(e2) });
-      await bus.publish(sessionId, { type: "turn_end", taskId, state: "failed" });
+      await bus.publish(sessionId, { type: "error", taskId: turnId, message: e2 instanceof Error ? e2.message : String(e2) });
+      await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state: "failed" });
     }
   }
 }
 
-async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session, taskId: string) {
+async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session, turnId: string, taskId: string) {
   const sessionId = session.id;
   const artifactBuffers = new Map<string, string>();
 
@@ -413,26 +477,26 @@ async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session,
       case "task": {
         const t = ev.value as Task;
         const state = taskStateName(t.status?.state);
-        await bus.publish(sessionId, { type: "status", taskId, state, message: statusText(t) });
+        await bus.publish(sessionId, { type: "status", taskId: turnId, state, message: statusText(t) });
         if (isTerminal(state)) {
-          await publishArtifactsAsDeltas(bus, sessionId, taskId, t, artifactBuffers);
-          await bus.publish(sessionId, { type: "turn_end", taskId, state, usage: taskUsage(t) });
+          await publishArtifactsAsDeltas(bus, sessionId, turnId, t, artifactBuffers);
+          await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state, usage: taskUsage(t) });
           return;
         }
         break;
       }
       case "statusUpdate": {
-        const u = ev.value as { status?: { state?: unknown; message?: A2AMessage; timestamp?: { toISOString?: () => string } } };
+        const u = ev.value as { status?: { state?: unknown; message?: A2AMessage } };
         const state = taskStateName(u.status?.state);
         const msg = u.status?.message;
         await bus.publish(sessionId, {
           type: "status",
-          taskId,
+          taskId: turnId,
           state,
           message: msg ? partsText(msg) || undefined : undefined,
         });
         if (isTerminal(state)) {
-          await bus.publish(sessionId, { type: "turn_end", taskId, state });
+          await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state });
           return;
         }
         break;
@@ -443,13 +507,13 @@ async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session,
         const aid = u.artifact.artifactId;
         const full = artifactText(u.artifact);
         if (u.append) {
-          await bus.publish(sessionId, { type: "delta", taskId, artifactId: aid, text: full, append: true });
+          await bus.publish(sessionId, { type: "delta", taskId: turnId, artifactId: aid, text: full, append: true });
           artifactBuffers.set(aid, (artifactBuffers.get(aid) ?? "") + full);
         } else {
           const prev = artifactBuffers.get(aid) ?? "";
           const delta = full.startsWith(prev) ? full.slice(prev.length) : full;
           if (delta) {
-            await bus.publish(sessionId, { type: "delta", taskId, artifactId: aid, text: delta, append: prev.length > 0 });
+            await bus.publish(sessionId, { type: "delta", taskId: turnId, artifactId: aid, text: delta, append: prev.length > 0 });
           }
           artifactBuffers.set(aid, full);
         }
@@ -458,19 +522,20 @@ async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session,
       case "message": {
         const m = ev.value as A2AMessage;
         const text = partsText(m);
-        if (text) await bus.publish(sessionId, { type: "delta", taskId, artifactId: "msg", text, append: false });
+        if (text) await bus.publish(sessionId, { type: "delta", taskId: turnId, artifactId: "msg", text, append: false });
         break;
       }
     }
   }
   // Stream ended without a terminal event: reconcile with one poll.
-  await pumpViaPolling(bus, api, session, taskId, true);
+  await pumpViaPolling(bus, api, session, turnId, taskId, true);
 }
 
 async function pumpViaPolling(
   bus: EventBus,
   api: KagentApi,
   session: Session,
+  turnId: string,
   taskId: string,
   quickCheck = false,
 ) {
@@ -486,23 +551,23 @@ async function pumpViaPolling(
     });
     if (task) {
       const state = taskStateName(task.status?.state);
-      await bus.publish(sessionId, { type: "status", taskId, state, message: statusText(task) });
-      await publishArtifactsAsDeltas(bus, sessionId, taskId, task, artifactBuffers);
+      await bus.publish(sessionId, { type: "status", taskId: turnId, state, message: statusText(task) });
+      await publishArtifactsAsDeltas(bus, sessionId, turnId, task, artifactBuffers);
       if (terminalStates.has(state)) {
-        await bus.publish(sessionId, { type: "turn_end", taskId, state, usage: taskUsage(task) });
+        await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state, usage: taskUsage(task) });
         return;
       }
     }
     await sleep(700);
   }
-  await bus.publish(sessionId, { type: "error", taskId, message: "turn did not finish in time" });
-  await bus.publish(sessionId, { type: "turn_end", taskId, state: "failed" });
+  await bus.publish(sessionId, { type: "error", taskId: turnId, message: "turn did not finish in time" });
+  await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state: "failed" });
 }
 
 async function publishArtifactsAsDeltas(
   bus: EventBus,
-  sessionId: string,
-  taskId: string,
+  sessionrId: string,
+  turnId: string,
   task: Task,
   artifactBuffers: Map<string, string>,
 ) {
@@ -513,7 +578,7 @@ async function publishArtifactsAsDeltas(
     if (full.length > prev.length) {
       const delta = full.slice(prev.length);
       artifactBuffers.set(aid, full);
-      await bus.publish(sessionId, { type: "delta", taskId, artifactId: aid, text: delta, append: prev.length > 0 });
+      await bus.publish(sessionrId, { type: "delta", taskId: turnId, artifactId: aid, text: delta, append: prev.length > 0 });
     }
   }
 }

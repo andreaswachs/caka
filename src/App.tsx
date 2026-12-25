@@ -38,11 +38,23 @@ export function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [turns, setTurns] = useState<Map<string, TurnState>>(new Map());
   const [needsLogin, setNeedsLogin] = useState(false);
+  /** The user's message echo between pressing Send and the SSE turn_start. */
+  const [pendingMessage, setPendingMessage] = useState<{ id: string; text: string } | null>(null);
+  /** A send-side error to surface inline (SSE errors arrive as turn state). */
+  const [turnError, setTurnError] = useState<string | null>(null);
 
   const selected = useMemo(
     () => sessions.find(s => s.id === selectedId) ?? null,
     [sessions, selectedId],
   );
+
+  /** The in-flight turn, if any — disables the composer while set. */
+  const activeTurn = useMemo(() => {
+    for (const t of turns.values()) {
+      if (["submitted", "working", "unknown", ""].includes(t.state)) return t;
+    }
+    return null;
+  }, [turns]);
 
   // ── bootstrap: who am I, what agents exist ────────────────────────
   const bootstrap = useCallback(async () => {
@@ -120,6 +132,11 @@ export function App() {
 
     const applyEvent = (ev: ChatEvent) => {
       if (typeof ev.seq === "number") lastSeqRef.current = ev.seq;
+      if (ev.type === "turn_start") {
+        setPendingMessage(null);
+        setTurnError(null);
+      }
+      if (ev.type === "error" && ev.message) setTurnError(ev.message);
       setTurns(prev => {
         const next = new Map(prev);
         switch (ev.type) {
@@ -174,14 +191,26 @@ export function App() {
   const sendMessage = useCallback(
     async (text: string) => {
       if (!selectedId) return;
+      // One turn at a time: kagent rejects a concurrent SendMessage on the
+      // same session (gRPC 9 resource conflict). The guard makes the wait
+      // visible instead of surfacing as an error after a silent 11s block.
+      if (activeTurn) return;
+      // Optimistic: show the message immediately; the SSE turn_start event
+      // replaces this local echo when it arrives (same taskId keying).
+      const optimisticId = `local-${crypto.randomUUID()}`;
+      setPendingMessage({ id: optimisticId, text });
       try {
         await api.send(selectedId, text);
       } catch (e) {
-        if (e instanceof UnauthorizedError) setNeedsLogin(true);
-        else console.error("send failed:", e);
+        setPendingMessage(null);
+        if (e instanceof UnauthorizedError) {
+          setNeedsLogin(true);
+        } else {
+          setTurnError(e instanceof Error ? e.message : "send failed");
+        }
       }
     },
-    [selectedId],
+    [selectedId, activeTurn],
   );
 
   const createSession = useCallback(
@@ -282,6 +311,9 @@ export function App() {
           session={selected}
           history={history}
           turns={turns}
+          pendingMessage={pendingMessage}
+          turnError={turnError}
+          activeTurn={activeTurn}
           onSend={sendMessage}
           onCancelTurn={cancelTurn}
           offline={connection === "offline"}
