@@ -20,7 +20,7 @@
  */
 
 import { KagentApi, GrpcError, GRPC_STATUS, type Session, type Task } from "./kagent/api";
-import type { TurnTracker } from "./turns";
+import { activeTurns, type TurnTracker } from "./turns";
 import { EventBus, type ChatEvent, type Usage } from "./nats";
 import type { Auth, AuthSession } from "./auth";
 import type { Artifact, Part, Message as A2AMessage } from "@/generated/a2a_pb";
@@ -244,8 +244,13 @@ export function apiRoutes(deps: ServerDeps): Route[] {
       state?: string;
     };
     const entries: Entry[] = [];
+    // Only terminal tasks appear in history — an in-flight turn is rendered
+    // live from its event stream (turn_start carries the user text, deltas
+    // the streaming reply); including it here would double-render both.
+    const terminal = new Set(["completed", "failed", "canceled", "rejected", "auth_required", "input_required"]);
     for (const t of tasks) {
       const state = taskStateName(t.status?.state);
+      if (!terminal.has(state)) continue;
       for (const m of t.history ?? []) {
         if (m.role === 1 /* ROLE_USER */) {
           entries.push({ kind: "user", text: partsText(m), taskId: t.id, ts: timelineTs(m), state });
@@ -316,6 +321,34 @@ export function apiRoutes(deps: ServerDeps): Route[] {
             /* closing */
           }
         }, 15_000);
+
+        // Re-emit in-flight turns first: a reconnecting tab (refresh,
+        // sleep/wake) has a brand-new consumer, and under interest retention
+        // the events published while it was gone are already dropped. The
+        // registry holds the turn's current state — user text, streamed text
+        // so far — so the transcript rebuilds instantly and the live stream
+        // continues from here.
+        for (const t of activeTurns.active(sessionId)) {
+          const seq = -Date.now(); // synthetic: never collides with stream seqs
+          send("turn_start", {
+            type: "turn_start",
+            taskId: t.turnId,
+            contextId: t.session.contextId || t.session.id,
+            text: t.userText,
+            seq,
+          });
+          if (t.text) {
+            send("delta", {
+              type: "delta",
+              taskId: t.turnId,
+              artifactId: "replay",
+              text: t.text,
+              append: false,
+              seq: seq - 1,
+            });
+          }
+          send("status", { type: "status", taskId: t.turnId, state: t.state, seq: seq - 2 });
+        }
 
         try {
           stopper = await d.bus.subscribe(
@@ -404,15 +437,34 @@ async function acceptTurn(
 ) {
   const sessionId = session.id;
   const bus = d.bus;
+  // Registered before the first publish so an SSE attach racing the very
+  // first event still finds the turn.
+  activeTurns.start({
+    turnId,
+    sessionId,
+    userText: text,
+    text: "",
+    state: "submitted",
+    session,
+    startedAt: Date.now(),
+  });
   try {
     // Publish turn_start immediately — the UI shows the user's message and
-    // the typing indicator from this, not from the HTTP response.
-    await bus.publish(sessionId, { type: "turn_start", taskId: turnId, contextId: session.contextId || session.id });
+    // the typing indicator from this, not from the HTTP response. The text
+    // rides along so a reconnected tab renders the user's message from the
+    // replay; history only carries it once the task is terminal.
+    await bus.publish(sessionId, {
+      type: "turn_start",
+      taskId: turnId,
+      contextId: session.contextId || session.id,
+      text,
+    });
 
     const task = await api.sendMessage(session, text, true);
     d.turns.bindTask(turnId, task.id!);
 
     await pumpTurn(bus, api, session, turnId, task.id!);
+    activeTurns.end(sessionId, turnId);
     d.turns.cleanup(turnId);
   } catch (e) {
     const message =
@@ -426,6 +478,7 @@ async function acceptTurn(
     console.error("[turn] send failed:", message);
     await bus.publish(sessionId, { type: "error", taskId: turnId, message });
     await bus.publish(sessionId, { type: "turn_end", taskId: turnId, state: "failed" });
+    activeTurns.end(sessionId, turnId);
     d.turns.cleanup(turnId);
   }
 }
@@ -471,6 +524,8 @@ export async function pumpTurn(
 async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session, turnId: string, taskId: string) {
   const sessionId = session.id;
   const artifactBuffers = new Map<string, string>();
+  const track = (text: string, state: string) =>
+    activeTurns.update(sessionId, turnId, { text, state });
 
   for await (const ev of api.subscribeToTask(session, taskId)) {
     switch (ev.case) {
@@ -509,6 +564,7 @@ async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session,
         if (u.append) {
           await bus.publish(sessionId, { type: "delta", taskId: turnId, artifactId: aid, text: full, append: true });
           artifactBuffers.set(aid, (artifactBuffers.get(aid) ?? "") + full);
+          track(artifactBuffers.get(aid) ?? "", "working");
         } else {
           const prev = artifactBuffers.get(aid) ?? "";
           const delta = full.startsWith(prev) ? full.slice(prev.length) : full;
@@ -516,6 +572,7 @@ async function pumpViaSubscribe(bus: EventBus, api: KagentApi, session: Session,
             await bus.publish(sessionId, { type: "delta", taskId: turnId, artifactId: aid, text: delta, append: prev.length > 0 });
           }
           artifactBuffers.set(aid, full);
+          track(full, "working");
         }
         break;
       }

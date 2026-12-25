@@ -22,6 +22,8 @@ export type ConnectionState = "connecting" | "online" | "offline" | "unauthorize
 export type TurnState = {
   taskId: string;
   state: string;
+  /** The user's message for this turn (from turn_start; carries across reloads). */
+  userText: string;
   /** Accumulated agent text for this turn. */
   text: string;
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
@@ -100,16 +102,30 @@ export function App() {
     if (id) location.hash = `#/sessions/${id}`;
     else location.hash = "";
     setSelectedId(id);
-    if (id) {
-      // New selection: reset local turn state, load history.
-      setTurns(new Map());
-      setHistory([]);
-      api.history(id).then(h => setHistory(h.entries)).catch(() => {});
-    } else {
-      setHistory([]);
-      setTurns(new Map());
-    }
   }, []);
+
+  // History loads on selection change. Stale responses are dropped (a slow
+  // response for session A must not wipe session B's transcript), and a
+  // failed load leaves live turns rendered — the next turn_end retries it.
+  useEffect(() => {
+    if (!selectedId) {
+      setHistory([]);
+      setTurns(new Map());
+      setPendingMessage(null);
+      return;
+    }
+    setTurns(new Map());
+    setPendingMessage(null);
+    let live = true;
+    api.history(selectedId).then(h => {
+      if (live) setHistory(h.entries);
+    }).catch(() => {
+      // keep whatever is rendered; turn_end refreshes history again
+    });
+    return () => {
+      live = false;
+    };
+  }, [selectedId]);
 
   // refresh the session list (after create/delete/rename)
   const refreshSessions = useCallback(async () => {
@@ -151,21 +167,26 @@ export function App() {
         const next = new Map(prev);
         switch (ev.type) {
           case "turn_start": {
-            next.set(ev.taskId!, { taskId: ev.taskId!, state: "submitted", text: "" });
+            next.set(ev.taskId!, {
+              taskId: ev.taskId!,
+              state: "submitted",
+              userText: (ev as { text?: string }).text ?? "",
+              text: "",
+            });
             break;
           }
           case "status": {
-            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "", text: "" };
+            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "", userText: "", text: "" };
             next.set(ev.taskId!, { ...t, state: ev.state ?? t.state, error: ev.type === "status" && ev.state === "failed" ? ev.message ?? t.error : t.error });
             break;
           }
           case "delta": {
-            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "working", text: "" };
+            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "working", userText: "", text: "" };
             next.set(ev.taskId!, { ...t, state: "working", text: t.text + (ev.text ?? "") });
             break;
           }
           case "turn_end": {
-            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: ev.state ?? "completed", text: "" };
+            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: ev.state ?? "completed", userText: "", text: "" };
             next.set(ev.taskId!, { ...t, state: ev.state ?? "completed", usage: ev.usage as TurnState["usage"] });
             // After a completed turn, the canonical history is the server's.
             // Drop only turns that are terminal so a concurrent live turn
@@ -186,7 +207,7 @@ export function App() {
             break;
           }
           case "error": {
-            const t = next.get(ev.taskId ?? "") ?? { taskId: ev.taskId ?? "", state: "failed", text: "" };
+            const t = next.get(ev.taskId ?? "") ?? { taskId: ev.taskId ?? "", state: "failed", userText: "", text: "" };
             next.set(t.taskId, { ...t, state: "failed", error: ev.message ?? "turn failed" });
             break;
           }

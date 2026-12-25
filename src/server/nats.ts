@@ -42,7 +42,7 @@ export const STREAM = "CHAT";
 export const subject = (sessionId: string) => `chat.session.${sessionId}`;
 
 export type ChatEvent =
-  | { type: "turn_start"; taskId: string; contextId: string }
+  | { type: "turn_start"; taskId: string; contextId: string; text?: string }
   | { type: "status"; taskId: string; state: string; message?: string }
   | { type: "delta"; taskId: string; artifactId: string; text: string; append: boolean }
   | { type: "turn_end"; taskId: string; state: string; usage?: Usage }

@@ -167,6 +167,7 @@ function LiveTurn({ turn, onCancel }: { turn: TurnState; onCancel: () => void })
   const working = turn.state === "submitted" || turn.state === "working" || turn.state === "unknown" || turn.state === "";
   return (
     <div className="space-y-6">
+      {turn.userText && <UserBubble text={turn.userText} />}
       {turn.error && (
         <div className="rounded-md border border-destructive/30 bg-destructive/10 px-4 py-3 text-[12.5px] text-destructive">
           {turn.error}
