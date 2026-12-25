@@ -124,14 +124,24 @@ export function App() {
   // ── SSE: live events for the selected session ─────────────────────
   const esRef = useRef<EventSource | null>(null);
   const lastSeqRef = useRef<number>(0);
+  /** JetStream seqs already applied — redeliveries are dropped. */
+  const appliedSeqsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     esRef.current?.close();
     lastSeqRef.current = 0;
+    appliedSeqsRef.current = new Set();
     if (!selectedId) return;
 
     const applyEvent = (ev: ChatEvent) => {
-      if (typeof ev.seq === "number") lastSeqRef.current = ev.seq;
+      if (typeof ev.seq === "number") {
+        // JetStream redelivers un-acked events after AckWait; applying one
+        // twice duplicates replies in the transcript. Seqs are monotonic
+        // per stream, so a seen-seq means a redelivery — drop it.
+        if (appliedSeqsRef.current.has(ev.seq)) return;
+        appliedSeqsRef.current.add(ev.seq);
+        lastSeqRef.current = ev.seq;
+      }
       if (ev.type === "turn_start") {
         setPendingMessage(null);
         setTurnError(null);
@@ -158,9 +168,19 @@ export function App() {
             const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: ev.state ?? "completed", text: "" };
             next.set(ev.taskId!, { ...t, state: ev.state ?? "completed", usage: ev.usage as TurnState["usage"] });
             // After a completed turn, the canonical history is the server's.
+            // Drop only turns that are terminal so a concurrent live turn
+            // from another device/tab is not wiped mid-flight.
             api.history(selectedId!).then(h => {
               setHistory(h.entries);
-              setTurns(new Map());
+              setTurns(prevTurns => {
+                const survivors = new Map<string, TurnState>();
+                for (const [id, turn] of prevTurns) {
+                  if (!["completed", "failed", "canceled", "rejected", "auth_required"].includes(turn.state)) {
+                    survivors.set(id, turn);
+                  }
+                }
+                return survivors;
+              });
             }).catch(() => {});
             refreshSessions();
             break;
