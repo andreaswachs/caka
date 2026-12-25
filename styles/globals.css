@@ -1,0 +1,139 @@
+/*
+ * caka design tokens.
+ *
+ * Direction: "control room, not terminal." A deep ink canvas — blue-charcoal,
+ * not pure black — with warm paper text and a single copper accent that
+ * marks user action. Agent output sits in a quieter steel blue. Hairline
+ * borders structure the space; nothing is a rounded grey SaaS card.
+ *
+ * Type: Sora for interface (geometric, technical, warm), IBM Plex Mono for
+ * machine speech — identifiers, states, code, usage figures.
+ */
+
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-agent: var(--agent);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+
+  --font-sans: "Sora", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", monospace;
+}
+
+:root {
+  /* canvas */
+  --background: #101418; /* ink */
+  --raised: #171c22;
+  --surface: #1f262e;
+
+  /* content */
+  --foreground: #e8e6e1; /* paper */
+  --muted-foreground: #9ba3ad;
+  --card: var(--raised);
+  --card-foreground: var(--foreground);
+  --popover: #171c22;
+  --popover-foreground: var(--foreground);
+
+  /* accents */
+  --primary: #d98e4a; /* copper — user action */
+  --primary-foreground: #101418;
+  --secondary: #1f262e;
+  --secondary-foreground: #e8e6e1;
+  --accent: #232c36;
+  --accent-foreground: #e8e6e1;
+  --agent: #7fa8c9; /* steel blue — agent output */
+
+  /* signals */
+  --ok: #6fbf8e;
+  --warn: #d9b44a;
+  --destructive: #d96e5f;
+
+  /* structure */
+  --border: #2a323b;
+  --input: #2a323b;
+  --ring: #d98e4a;
+}
+
+.dark {
+  --background: #101418;
+  --foreground: #e8e6e1;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  html {
+    @apply antialiased;
+  }
+  body {
+    @apply bg-background text-foreground font-sans m-0;
+    font-feature-settings: "ss01" on;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 30%, transparent);
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-ring;
+  }
+}
+
+/* Thin scrollbars that fit the canvas */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a323b transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #2a323b;
+  border-radius: 3px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* The typing indicator: three pulses, not a spinner */
+@keyframes caka-pulse {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+.typing-dot {
+  animation: caka-pulse 1.2s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) { animation-delay: 0.2s; }
+.typing-dot:nth-child(3) { animation-delay: 0.4s; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+  .typing-dot { animation: none; opacity: 0.6; }
+}

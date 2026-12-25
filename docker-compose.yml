@@ -1,0 +1,54 @@
+# caka local stack.
+#
+# Runs the app + a single-node NATS JetStream with authentication/authorization
+# (one app user, one management user — mirrors the in-cluster deployment).
+#
+# Prerequisite: the kagent controller port-forward:
+#   kubectl port-forward -n kagent svc/kagent-controller 18083:8083
+#
+# Then:
+#   docker compose up --build
+#   open http://localhost:8090  (dev key: caka-local-dev-01)
+#
+# .env (or export) overrides anything below; see config.ts for the full list.
+
+name: caka
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    command: -js -c /etc/nats/nats.conf
+    volumes:
+      - ./deploy/nats:/etc/nats:ro
+      - nats-data:/data
+    ports:
+      - "14222:4222"
+      - "18222:8222"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  caka:
+    build:
+      context: .
+    environment:
+      AUTH_MODE: dev
+      CAKA_DEV_API_KEY: ${CAKA_DEV_API_KEY:-caka-local-dev-01}
+      CAKA_DEV_USER: ${CAKA_DEV_USER:-andreas@wachs.email}
+      KAGENT_API_URL: http://host.docker.internal:18083
+      NATS_URL: nats://nats:4222
+      NATS_USER: caka
+      NATS_PASSWORD: chat-local
+      PORT: "8080"
+    ports:
+      - "${CAKA_PORT:-8090}:8080"
+    depends_on:
+      nats:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  nats-data:

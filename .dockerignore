@@ -1,0 +1,13 @@
+node_modules
+dist
+.env
+.git
+.github
+docs
+*.md
+docker-compose.yml
+deploy
+homelab
+.claude
+.agents
+.cursor
