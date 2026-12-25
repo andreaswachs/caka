@@ -46,6 +46,9 @@ export function loadConfig(): Config {
       redirectUri: need("OIDC_REDIRECT_URI"),
       scope: process.env.OIDC_SCOPE,
       cookieSecret: need("CAKA_COOKIE_SECRET"),
+      // Optional: enables scripted access in oidc deployments too.
+      devApiKey: process.env.CAKA_DEV_API_KEY,
+      devUser: process.env.CAKA_DEV_USER,
     };
   } else if (authMode === "dev") {
     auth = {

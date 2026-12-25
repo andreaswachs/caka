@@ -32,6 +32,14 @@ export type AuthConfig =
       scope?: string;
       /** Cookie signing secret (>= 32 bytes hex/base64/utf8). */
       cookieSecret: string;
+      /**
+       * Optional static API key for scripted access (CI, agents) under a
+       * dedicated dev identity — works in oidc mode too, so deployments
+       * can be validated without a browser. Absent = key auth disabled.
+       */
+      devApiKey?: string;
+      /** Identity used for dev-key calls (defaults to dev@local). */
+      devUser?: string;
     }
   | {
       mode: "dev";
@@ -72,17 +80,22 @@ export class Auth {
     return timingSafeEqual(ab, bb);
   }
 
-  /** Check a request's dev API key (header, cookie, or ?key= for SSE). */
-  checkDevKey(req: Request): boolean {
-    if (this.cfg.mode !== "dev") return false;
+  /** Check a request's static key against `want` (header, x-api-key, or ?key= for SSE). */
+  private checkKey(req: Request, want: string): boolean {
     const header = req.headers.get("authorization");
-    if (header?.startsWith("Bearer ") && this.constantTimeEq(header.slice(7), this.cfg.apiKey)) return true;
+    if (header?.startsWith("Bearer ") && this.constantTimeEq(header.slice(7), want)) return true;
     const xkey = req.headers.get("x-api-key");
-    if (xkey && this.constantTimeEq(xkey, this.cfg.apiKey)) return true;
+    if (xkey && this.constantTimeEq(xkey, want)) return true;
     const url = new URL(req.url);
     const qkey = url.searchParams.get("key");
-    if (qkey && this.constantTimeEq(qkey, this.cfg.apiKey)) return true;
+    if (qkey && this.constantTimeEq(qkey, want)) return true;
     return false;
+  }
+
+  /** Check a request's dev API key (dev mode's configured key). */
+  checkDevKey(req: Request): boolean {
+    if (this.cfg.mode !== "dev") return false;
+    return this.checkKey(req, this.cfg.apiKey);
   }
 
   // ── Session cookie ─────────────────────────────────────────────────
@@ -126,9 +139,16 @@ export class Auth {
       if (!this.checkDevKey(req)) return null;
       return { user: this.cfg.devUser, exp: Math.floor(Date.now() / 1000) + 3600 };
     }
+    // oidc: cookie first, then the optional dev key (scripted access).
     const cookies = req.headers.get("cookie") ?? "";
     const val = getCookie(cookies, this.cookieName());
-    return this.verifySession(val);
+    const session = this.verifySession(val);
+    if (session) return session;
+    const devKey = this.cfg.mode === "oidc" ? this.cfg.devApiKey : undefined;
+    if (devKey && this.checkKey(req, devKey)) {
+      return { user: this.cfg.devUser ?? "dev@local", exp: Math.floor(Date.now() / 1000) + 3600 };
+    }
+    return null;
   }
 
   // ── OIDC flow ──────────────────────────────────────────────────────

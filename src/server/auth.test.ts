@@ -86,3 +86,26 @@ describe("OIDC authorize URL", () => {
     expect(url.searchParams.get("nonce")).toBe("nc");
   });
 });
+
+describe("Auth oidc mode with optional dev key", () => {
+  test("accepts the dev key when configured", () => {
+    const auth = new Auth({ ...oidcCfg, devApiKey: "cak-x", devUser: "bot@example.com" });
+    const req = new Request("https://x/api/me", { headers: { authorization: "Bearer cak-x" } });
+    expect(auth.sessionFrom(req)?.user).toBe("bot@example.com");
+  });
+
+  test("rejects the dev key when not configured", () => {
+    const auth = new Auth(oidcCfg);
+    const req = new Request("https://x/api/me", { headers: { authorization: "Bearer cak-x" } });
+    expect(auth.sessionFrom(req)).toBeNull();
+  });
+
+  test("prefers a valid cookie over the dev key", () => {
+    const auth = new Auth({ ...oidcCfg, devApiKey: "cak-x", devUser: "bot@example.com" });
+    const cookie = auth.signSession({ user: "human@example.com", exp: Math.floor(Date.now() / 1000) + 3600 });
+    const req = new Request("https://x/api/me", {
+      headers: { cookie: `caka_session=${cookie}`, authorization: "Bearer cak-x" },
+    });
+    expect(auth.sessionFrom(req)?.user).toBe("human@example.com");
+  });
+});

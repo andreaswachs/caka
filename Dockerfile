@@ -31,7 +31,7 @@ COPY src ./src
 COPY styles ./styles
 
 # Non-root user per pod security baseline.
-RUN groupadd -r caka && useradd -r -g caka caka && chown -R caka:caka /app
+RUN groupadd -r -g 10000 caka && useradd -r -u 10000 -g caka caka && chown -R caka:caka /app
 USER caka
 
 EXPOSE 8080
