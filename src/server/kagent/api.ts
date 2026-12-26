@@ -241,23 +241,43 @@ export class KagentApi {
     });
   }
 
-  /** Send a user message; returns the task immediately (not waiting for the turn). */
+  /**
+   * Send a user message; returns the task immediately (not waiting for the turn).
+   * A `FAILED_PRECONDITION` (the session's actor is mid-lifecycle — e.g. the
+   * placement that follows session creation, or an actor resume still settling)
+   * is retried for up to 20s: the wake window. Callers see the error only when
+   * the session is genuinely stuck.
+   */
   async sendMessage(session: Session, text: string, returnImmediately = true): Promise<Task> {
     const req = create(SendMessageRequestSchema, {
       tenant: this.a2aTenant(session),
       message: this.userMessage(session, text),
       configuration: { returnImmediately },
     });
-    const res = await this.client.unary(
-      A2A_SVC,
-      "SendMessage",
-      SendMessageRequestSchema,
-      SendMessageResponseSchema,
-      req,
-      A2A_HEADERS,
-    );
-    if (res.payload.case === "task" && res.payload.value) return res.payload.value;
-    throw new GrpcError(GRPC_STATUS.INTERNAL, "send returned a message, not a task");
+    const deadline = Date.now() + 20_000;
+    let lastErr: unknown;
+    for (let attempt = 0; Date.now() < deadline; attempt++) {
+      try {
+        const res = await this.client.unary(
+          A2A_SVC,
+          "SendMessage",
+          SendMessageRequestSchema,
+          SendMessageResponseSchema,
+          req,
+          A2A_HEADERS,
+        );
+        if (res.payload.case === "task" && res.payload.value) return res.payload.value;
+        throw new GrpcError(GRPC_STATUS.INTERNAL, "send returned a message, not a task");
+      } catch (e) {
+        lastErr = e;
+        const retryable = e instanceof GrpcError && e.code === GRPC_STATUS.FAILED_PRECONDITION;
+        if (!retryable) throw e;
+        // fresh message id per retry — the old id is already rejected
+        req.message = this.userMessage(session, text);
+        await new Promise(r => setTimeout(r, attempt < 5 ? 500 * (attempt + 1) : 2000));
+      }
+    }
+    throw lastErr ?? new GrpcError(GRPC_STATUS.FAILED_PRECONDITION, "send: session busy for over 20s");
   }
 
   /**
