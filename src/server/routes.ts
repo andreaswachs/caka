@@ -293,8 +293,9 @@ export function apiRoutes(deps: ServerDeps): Route[] {
 
   const streamEvents = route("GET", "/api/sessions/:id/stream", async (req, p, s, d, url) => {
     const sessionId = p.id!;
+    const api = d.api(s.user);
     // Validate session exists & belongs to user.
-    const session = await d.api(s.user).getSession(sessionId);
+    const session = await api.getSession(sessionId);
 
     const lastEventId = req.headers.get("last-event-id") ?? url.searchParams.get("lastEventId");
     const fromSeq = lastEventId ? Number(lastEventId) + 1 : 1;
@@ -321,6 +322,34 @@ export function apiRoutes(deps: ServerDeps): Route[] {
             /* closing */
           }
         }, 15_000);
+
+        // Re-adopt orphaned kagent tasks: if the BFF pod was replaced (or the
+        // pump crashed) while a turn ran, no one republishes its remaining
+        // events — the user's SSE reconnects and goes silent. Find the
+        // session's non-terminal task and re-attach a pump. Events already
+        // persisted to the task stay in its history, so the pump resumes from
+        // the current state rather than replaying from scratch.
+        {
+          const tasks = await api.listTasks(session, { historyLength: 0, includeArtifacts: false }).catch(() => []);
+          for (const t of tasks) {
+            const state = taskStateName(t.status?.state);
+            const isLive = ["submitted", "working", "unknown"].includes(state);
+            const alreadyTracked = [...activeTurns.active(sessionId)].some(a => a.session && a.turnId);
+            if (!isLive || alreadyTracked) continue;
+            // Task IDs here are kagent task ids (a recovered turn has no BFF
+            // turn id); reuse the task id as the client-visible turn id.
+            activeTurns.start({
+              turnId: t.id!,
+              sessionId,
+              userText: "",
+              text: "",
+              state,
+              session,
+              startedAt: Date.now(),
+            });
+            void pumpTurn(d.bus, api, session, t.id!, t.id!).catch(() => {});
+          }
+        }
 
         // Re-emit in-flight turns first: a reconnecting tab (refresh,
         // sleep/wake) has a brand-new consumer, and under interest retention
