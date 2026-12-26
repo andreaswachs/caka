@@ -157,7 +157,7 @@ export function subscribeSession(
   });
 
   es.addEventListener("open", () => handlers.onOpen?.());
-  for (const type of ["turn_start", "status", "delta", "turn_end", "error"]) {
+  for (const type of ["turn_start", "phase", "status", "delta", "turn_end", "error"]) {
     es.addEventListener(type, ev => {
       try {
         const data = JSON.parse((ev as MessageEvent).data);

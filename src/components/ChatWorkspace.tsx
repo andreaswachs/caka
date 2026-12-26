@@ -189,13 +189,28 @@ function LiveTurn({ turn, onCancel }: { turn: TurnState; onCancel: () => void })
             </p>
           ) : (
             working && (
-              <div className="flex items-center gap-2 py-1" role="status" aria-label="Agent is working">
-                <span className="flex gap-1">
-                  <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
-                  <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
-                  <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
-                </span>
-                <span className="text-[12px] text-muted-foreground font-mono">{turn.state || "working"}</span>
+              <div className="flex flex-col gap-1.5 py-1" role="status" aria-label="Agent is working">
+                <div className="flex items-center gap-2">
+                  <span className="flex gap-1">
+                    <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
+                    <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
+                    <span className="typing-dot size-1.5 rounded-full bg-agent inline-block" />
+                  </span>
+                  <span className="text-[12px] text-muted-foreground font-mono">
+                    {turn.phase?.phase === "waking"
+                      ? "restoring sandbox…"
+                      : turn.phase?.phase === "sandbox_ready"
+                        ? turn.phase.detail?.toLowerCase() ?? "sandbox ready"
+                        : turn.phase?.phase === "queued"
+                          ? "queued…"
+                          : (turn.state || "working")}
+                  </span>
+                </div>
+                {turn.phase?.phase === "waking" && turn.phase.detail && (
+                  <p className="text-[11px] text-muted-foreground/60 font-mono max-w-md leading-relaxed border-l border-border pl-2">
+                    {turn.phase.detail}
+                  </p>
+                )}
               </div>
             )
           )}

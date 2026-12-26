@@ -43,6 +43,15 @@ export const subject = (sessionId: string) => `chat.session.${sessionId}`;
 
 export type ChatEvent =
   | { type: "turn_start"; taskId: string; contextId: string; text?: string }
+  | {
+      /** A lifecycle narration point: what kagent/ATE is doing for this turn. */
+      type: "phase";
+      taskId: string;
+      phase: string;
+      detail?: string;
+      /** ms since turn_start — lets the UI show elapsed time per phase. */
+      elapsedMs: number;
+    }
   | { type: "status"; taskId: string; state: string; message?: string }
   | { type: "delta"; taskId: string; artifactId: string; text: string; append: boolean }
   | { type: "turn_end"; taskId: string; state: string; usage?: Usage }

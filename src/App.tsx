@@ -26,6 +26,8 @@ export type TurnState = {
   userText: string;
   /** Accumulated agent text for this turn. */
   text: string;
+  /** kagent lifecycle narration: what ATE is doing (waking, sandbox_ready…). */
+  phase?: { phase: string; detail?: string; elapsedMs: number };
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   error?: string;
 };
@@ -178,6 +180,18 @@ export function App() {
           case "status": {
             const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "", userText: "", text: "" };
             next.set(ev.taskId!, { ...t, state: ev.state ?? t.state, error: ev.type === "status" && ev.state === "failed" ? ev.message ?? t.error : t.error });
+            break;
+          }
+          case "phase": {
+            const t = next.get(ev.taskId!) ?? { taskId: ev.taskId!, state: "submitted", userText: "", text: "" };
+            next.set(ev.taskId!, {
+              ...t,
+              phase: {
+                phase: (ev as { phase?: string }).phase ?? "",
+                detail: (ev as { detail?: string }).detail,
+                elapsedMs: Number((ev as { elapsedMs?: number }).elapsedMs ?? 0),
+              },
+            });
             break;
           }
           case "delta": {

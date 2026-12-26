@@ -460,7 +460,43 @@ async function acceptTurn(
       text,
     });
 
-    const task = await api.sendMessage(session, text, true);
+    // Narrate the ATE wake: SendMessage blocks while the Substrate resumes
+    // the session's actor — fetching its snapshot from object storage,
+    // restoring the gVisor sandbox, and probing the runtime until it answers.
+    // That is 5-15s of silence on a cold session, so tell the user what is
+    // happening instead of showing bare typing dots. A timer keeps the
+    // narration honest while the call is in flight, and one phase event is
+    // published when the wake completes (with its measured duration).
+    const turnStart = Date.now();
+    const phase = (phase: string, detail?: string) =>
+      bus.publish(sessionId, {
+        type: "phase",
+        taskId: turnId,
+        phase,
+        detail,
+        elapsedMs: Date.now() - turnStart,
+      });
+    await phase("queued", "Turn accepted");
+
+    const wakeTimer = setTimeout(() => {
+      void phase(
+        "waking",
+        "Restoring the sandbox: snapshot download, gVisor sandbox restore, runtime wakeup",
+      );
+    }, 600);
+    let task;
+    try {
+      task = await api.sendMessage(session, text, true);
+    } finally {
+      clearTimeout(wakeTimer);
+    }
+    const wakeMs = Date.now() - turnStart;
+    await phase(
+      "sandbox_ready",
+      wakeMs > 2500
+        ? `Sandbox restored in ${(wakeMs / 1000).toFixed(1)}s`
+        : `Sandbox already warm (${(wakeMs / 1000).toFixed(1)}s)`,
+    );
     d.turns.bindTask(turnId, task.id!);
 
     await pumpTurn(bus, api, session, turnId, task.id!);
