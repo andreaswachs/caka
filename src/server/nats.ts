@@ -39,6 +39,8 @@ import {
 } from "nats";
 
 export const STREAM = "CHAT";
+/** Durable turn registry (TTL, not interest): survives pod restarts. */
+export const TURNS_STREAM = "TURNS";
 export const subject = (sessionId: string) => `chat.session.${sessionId}`;
 
 export type ChatEvent =
@@ -130,6 +132,21 @@ export class EventBus {
     } catch {
       await this.jsm.streams.add(cfg);
     }
+    // The TURNS registry stream: maps turn ids → kagent task ids per session,
+    // persisted (not interest-based) so a replacement pod can re-adopt turns
+    // in flight when its predecessor died. A short TTL prunes abandoned turns.
+    try {
+      await this.jsm.streams.info(TURNS_STREAM);
+    } catch {
+      await this.jsm.streams.add({
+        name: TURNS_STREAM,
+        subjects: ["turns.session.>"],
+        retention: RetentionPolicy.Limits,
+        storage: StorageType.File,
+        max_age: 24 * 60 * 60 * 1e9,
+        num_replicas: 1,
+      });
+    }
   }
 
   /** Publish a chat event for a session. */
@@ -137,6 +154,43 @@ export class EventBus {
     await this.ready();
     const data = new TextEncoder().encode(JSON.stringify(event));
     await this.js.publish(subject(sessionId), data);
+  }
+
+  /** Record the turn→task mapping in the durable registry stream. */
+  async recordTurn(sessionId: string, turnId: string, taskId: string, userText: string): Promise<void> {
+    await this.ready();
+    // One subject per session — "the session's current turn" — so a
+    // replacement pod can fetch it with last_by_subj. The registry is a
+    // pointer, not a history: each turn overwrites the previous pointer.
+    const data = new TextEncoder().encode(JSON.stringify({ turnId, taskId, userText, at: Date.now() }));
+    await this.js.publish(`turns.session.${sessionId}`, data);
+  }
+
+  /**
+   * The session's most recent turn registry entries (newest first) — the
+   * replacement pod reads these to re-adopt turns orphaned by a predecessor.
+   */
+  async recentTurns(sessionId: string): Promise<{ turnId: string; taskId: string; userText: string; at: number }[]> {
+    await this.ready();
+    const out: { turnId: string; taskId: string; userText: string; at: number }[] = [];
+    try {
+      // The newest registry entry for the session's most recent turn. One
+      // turn is active at a time (the composer guards it), so the newest
+      // entry suffices for re-adoption.
+      const msg = await this.jsm.streams.getMessage(TURNS_STREAM, {
+        last_by_subj: `turns.session.${sessionId}`,
+      });
+      if (msg) {
+        try {
+          out.push(JSON.parse(new TextDecoder().decode(msg.data)));
+        } catch {
+          /* malformed registry entry */
+        }
+      }
+    } catch {
+      /* no turns recorded */
+    }
+    return out;
   }
 
   /**

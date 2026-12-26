@@ -323,31 +323,29 @@ export function apiRoutes(deps: ServerDeps): Route[] {
           }
         }, 15_000);
 
-        // Re-adopt orphaned kagent tasks: if the BFF pod was replaced (or the
-        // pump crashed) while a turn ran, no one republishes its remaining
-        // events — the user's SSE reconnects and goes silent. Find the
-        // session's non-terminal task and re-attach a pump. Events already
-        // persisted to the task stay in its history, so the pump resumes from
-        // the current state rather than replaying from scratch.
+        // Re-adopt orphaned turns: if the BFF pod was replaced (or a pump
+        // crashed) while a turn ran, no one republishes its remaining
+        // events — the user's SSE reconnects and goes silent until they
+        // switch sessions. The durable TURNS registry (NATS, 24h TTL) holds
+        // the session's current turn pointer across pod restarts; read it,
+        // check whether the kagent task is still live, and re-attach a pump.
         {
-          const tasks = await api.listTasks(session, { historyLength: 0, includeArtifacts: false }).catch(() => []);
-          for (const t of tasks) {
-            const state = taskStateName(t.status?.state);
-            const isLive = ["submitted", "working", "unknown"].includes(state);
-            const alreadyTracked = [...activeTurns.active(sessionId)].some(a => a.session && a.turnId);
-            if (!isLive || alreadyTracked) continue;
-            // Task IDs here are kagent task ids (a recovered turn has no BFF
-            // turn id); reuse the task id as the client-visible turn id.
-            activeTurns.start({
-              turnId: t.id!,
-              sessionId,
-              userText: "",
-              text: "",
-              state,
-              session,
-              startedAt: Date.now(),
-            });
-            void pumpTurn(d.bus, api, session, t.id!, t.id!).catch(() => {});
+          const [reg] = await d.bus.recentTurns(sessionId).catch(() => []);
+          if (reg && !activeTurns.active(sessionId).some(a => a.turnId === reg.turnId)) {
+            const task = await api.getTask(session, reg.taskId, -1).catch(() => null);
+            const state = task ? taskStateName(task.status?.state) : "";
+            if (task && ["submitted", "working", "unknown"].includes(state)) {
+              activeTurns.start({
+                turnId: reg.turnId,
+                sessionId,
+                userText: reg.userText,
+                text: "",
+                state,
+                session,
+                startedAt: Date.now(),
+              });
+              void pumpTurn(d.bus, api, session, reg.turnId, reg.taskId).catch(() => {});
+            }
           }
         }
 
@@ -527,6 +525,9 @@ async function acceptTurn(
         : `Sandbox already warm (${(wakeMs / 1000).toFixed(1)}s)`,
     );
     d.turns.bindTask(turnId, task.id!);
+    // Durable registry: a replacement pod reads this to re-adopt the turn
+    // when it connects — the in-memory TurnTracker dies with this pod.
+    await bus.recordTurn(sessionId, turnId, task.id!, text).catch(() => {});
 
     await pumpTurn(bus, api, session, turnId, task.id!);
     activeTurns.end(sessionId, turnId);
