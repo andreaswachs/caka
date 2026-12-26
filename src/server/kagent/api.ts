@@ -254,7 +254,7 @@ export class KagentApi {
       message: this.userMessage(session, text),
       configuration: { returnImmediately },
     });
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 45_000;
     let lastErr: unknown;
     for (let attempt = 0; Date.now() < deadline; attempt++) {
       try {
@@ -277,7 +277,7 @@ export class KagentApi {
         await new Promise(r => setTimeout(r, attempt < 5 ? 500 * (attempt + 1) : 2000));
       }
     }
-    throw lastErr ?? new GrpcError(GRPC_STATUS.FAILED_PRECONDITION, "send: session busy for over 20s");
+    throw lastErr ?? new GrpcError(GRPC_STATUS.FAILED_PRECONDITION, "send: session busy for over 45s");
   }
 
   /**
